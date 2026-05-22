@@ -1,0 +1,16 @@
+name: Build Windows EXE
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.x'
+      - run: pip install pyinstaller
+      - run: pyinstaller --onefile linwin.py
+      - uses: actions/upload-artifact@v3
+        with:
+          name: linwin-exe
+          path: dist/linwin.exe
