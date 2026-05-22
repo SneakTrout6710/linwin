@@ -2,7 +2,7 @@
 """
 linwin - Linux command simulator for Windows
 Supports config file ~/.linwinrc, path mapping, script preprocessing,
-command history, alias, man multi-section, multi-language.
+command history, alias, man multi-section, multi-language, Tab completion.
 Usage:
     linwin [--cmd]                 # enter interactive mode
     linwin <command> [args...]     # single execution
@@ -20,13 +20,14 @@ import shutil
 import urllib.request
 import atexit
 import locale
+import glob
 
 # ================================================
 # 0. Multi-language support
 # ================================================
 MESSAGES = {
-    "linwin - Linux command simulator for Windows\nSupports config file ~/.linwinrc, path mapping, script preprocessing,\ncommand history, alias, man multi-section, multi-language.\nUsage:\n    linwin [--cmd]                 # enter interactive mode\n    linwin <command> [args...]     # single execution\n    linwin --help / --version":
-    "linwin - 在 Windows 上像 Linux 一样使用命令行\n支持配置文件 ~/.linwinrc，目录映射，脚本路径替换，\n命令历史与补全，alias，man 多章节，多语言。\n用法：\n    linwin [--cmd]                 # 进入交互模式\n    linwin <command> [args...]     # 单次执行\n    linwin --help / --version",
+    "linwin - Linux command simulator for Windows\nSupports config file ~/.linwinrc, path mapping, script preprocessing,\ncommand history, alias, man multi-section, multi-language, Tab completion.\nUsage:\n    linwin [--cmd]                 # enter interactive mode\n    linwin <command> [args...]     # single execution\n    linwin --help / --version":
+    "linwin - 在 Windows 上像 Linux 一样使用命令行\n支持配置文件 ~/.linwinrc，目录映射，脚本路径替换，\n命令历史与补全，alias，man 多章节，多语言，Tab 补全。\n用法：\n    linwin [--cmd]                 # 进入交互模式\n    linwin <command> [args...]     # 单次执行\n    linwin --help / --version",
     
     "Loaded config: {}": "已加载配置: {}",
     "Config file {} read failed: {}": "配置文件 {} 读取失败: {}",
@@ -41,6 +42,7 @@ MESSAGES = {
         "内建命令: cd, export KEY=VALUE, alias name='command'",
     "Command history enabled (up/down arrows)": 
         "已启用命令历史（上下箭头）",
+    "Tab completion enabled": "已启用 Tab 补全",
     "Tip: install pyreadline3 for command history and autocompletion": 
         "提示：安装 pyreadline3 可获得命令历史和自动补全",
     "Parse error: {}": "解析错误: {}",
@@ -92,37 +94,34 @@ MESSAGES = {
     "Command execution error: {}": "命令执行异常: {}",
     "cd command can only be used in interactive mode (linwin --cmd).": 
         "cd 命令只能在交互模式 (linwin --cmd) 下使用。",
-    "linwin v1.2": "linwin v1.2",
+    "linwin v1.3": "linwin v1.3",
     "[linwin] => {}": "[linwin] => {}",
     "alias {}='{}'": "alias {}='{}'",
     "alias {}='{}' (not found)": "alias {}='{}' (未找到)",
     "Exit interactive mode": "退出交互模式",
-    "linwin>": "linwin>",  # 备用提示符，不会直接显示，因为使用 prompt_format
+    "linwin>": "linwin>",
 }
 
 class Translator:
     def __init__(self, lang='en'):
         self.lang = lang
-    def t(self, text, **kwargs):
+    def t(self, text, *args, **kwargs):
         if self.lang == 'zh' and text in MESSAGES:
             template = MESSAGES[text]
         else:
             template = text
-        if kwargs:
-            return template.format(**kwargs)
-        return template
+        return template.format(*args, **kwargs)
 
-# Initialize translator based on config or system locale
 def get_system_lang():
     try:
-        lc, enc = locale.getdefaultlocale()
-        if lc and lc.startswith('zh'):
+        loc = locale.getlocale()[0]
+        if loc and loc.startswith('zh'):
             return 'zh'
     except:
         pass
     return 'en'
 
-TR = Translator('en')  # placeholder, will be updated after loading config
+TR = Translator('en')  # placeholder, updated after config load
 
 def strip_json_comments(text):
     """Remove // and /* */ comments from JSON-like string"""
@@ -135,7 +134,7 @@ def strip_json_comments(text):
     return '\n'.join(lines)
 
 # ================================================
-# 1. Configuration loading (with language support)
+# 1. Configuration loading
 # ================================================
 DEFAULT_CONFIG = {
     "bash_path": None,
@@ -146,10 +145,11 @@ DEFAULT_CONFIG = {
     "script_preprocessor": True,
     "prompt_format": "linwin $PWD> ",
     "aliases": {},
-    "language": ""   # empty means auto-detect
+    "language": ""
 }
 
 def load_config():
+    global TR, ALIASES
     config = DEFAULT_CONFIG.copy()
     paths = []
     env_conf = os.environ.get("LINWIN_CONFIG")
@@ -175,25 +175,19 @@ def load_config():
         if key in loaded_config:
             config[key] = loaded_config[key]
 
-    # Language determination
-    lang = config["language"]
-    if not lang:
-        lang = get_system_lang()
-    global TR
+    lang = config["language"] or get_system_lang()
     TR = Translator(lang)
 
-    # Auto map /usr/bin
     if "/usr/bin" not in config["path_mapping"]:
         for candidate in [r"C:\Program Files", r"C:\Program Files (x86)"]:
             if os.path.isdir(candidate):
                 config["path_mapping"]["/usr/bin"] = candidate
                 break
 
-    # Restore persistent aliases
-    global ALIASES
     ALIASES.update(config.get("aliases", {}))
     return config
 
+ALIASES = {}
 CONFIG = load_config()
 
 # ================================================
@@ -427,13 +421,47 @@ def save_aliases_to_config(aliases):
     except Exception:
         pass
 
+def make_completer():
+    """Build a completer function that suggests commands or files."""
+    builtins = ['cd', 'export', 'alias', 'exit', 'quit', 'logout']
+    mapped = list(CMD_MAP.keys())
+    aliases = list(ALIASES.keys())
+    all_commands = sorted(set(builtins + mapped + aliases))
+
+    def completer(text, state):
+        beg = readline.get_begidx()
+        if beg == 0:
+            # Command completion
+            matches = [c for c in all_commands if c.startswith(text)]
+        else:
+            # File/directory completion
+            try:
+                expanded = os.path.expanduser(text)
+                candidates = glob.glob(expanded + '*')
+                matches = []
+                for c in candidates:
+                    if os.path.isdir(c):
+                        matches.append(c + os.sep)
+                    else:
+                        matches.append(c)
+            except Exception:
+                matches = []
+        try:
+            return matches[state]
+        except IndexError:
+            return None
+    return completer
+
 def interactive_mode():
     prompt_template = CONFIG.get("prompt_format", "linwin $PWD> ")
     print(TR.t("linwin interactive mode (type 'exit' to quit)"))
     print(TR.t("Built-in commands: cd, export KEY=VALUE, alias name='command'"))
     if readline:
         setup_readline()
+        readline.set_completer(make_completer())
+        readline.parse_and_bind("tab: complete")
         print(TR.t("Command history enabled (up/down arrows)"))
+        print(TR.t("Tab completion enabled"))
     else:
         print(TR.t("Tip: install pyreadline3 for command history and autocompletion"))
 
@@ -443,10 +471,12 @@ def interactive_mode():
         try:
             pwd = os.getcwd()
             display_path = to_linux_path(pwd) if CONFIG.get("show_linux_path", True) else pwd
-            # Replace $PWD with current path (no translation needed for variable part)
             prompt = prompt_template.replace("$PWD", display_path)
             line = input(prompt)
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            print("^C")
+            continue
+        except EOFError:
             print()
             break
         line = line.strip()
@@ -455,7 +485,6 @@ def interactive_mode():
         if line.lower() in ('exit', 'quit', 'logout'):
             break
 
-        # Pipes/redirections are now unified in run_command
         try:
             parts = shlex.split(line)
         except ValueError as e:
@@ -467,7 +496,6 @@ def interactive_mode():
         cmd = parts[0]
         args = parts[1:]
 
-        # Built-in commands
         if cmd == "cd":
             handle_cd(args)
             save_history()
@@ -500,7 +528,6 @@ def interactive_mode():
             save_history()
             continue
 
-        # Alias expansion
         if cmd in ALIASES:
             expanded = ALIASES[cmd] + ' ' + ' '.join(shlex.quote(a) for a in args)
             try:
@@ -566,12 +593,11 @@ def handle_cd(args):
         print(TR.t("cd: no such file or directory: {}", target))
 
 # ================================================
-# 8. Core command execution (with all improvements)
+# 8. Core command execution
 # ================================================
 def run_command(cmd, args, foreground=True):
     full_input = ' '.join([cmd] + args)
 
-    # Pipes/redirections
     if any(ch in full_input for ch in ['|', '>', '<', '&', ';']):
         bash = find_bash()
         if bash:
@@ -584,7 +610,6 @@ def run_command(cmd, args, foreground=True):
             print(f"[linwin] {TR.t('Bash not found, cannot handle pipes/redirection')}")
         return
 
-    # Script file
     if is_script_file(cmd):
         bash = find_bash()
         if not bash:
@@ -599,7 +624,6 @@ def run_command(cmd, args, foreground=True):
         exec_cmd(cmd_list, foreground)
         return
 
-    # Commands that need Bash
     mapped = CMD_MAP.get(cmd)
     if mapped == "__bash_needed__":
         bash = find_bash()
@@ -613,7 +637,6 @@ def run_command(cmd, args, foreground=True):
             print(TR.t("Command '{}' requires Bash, please install Git Bash or WSL.", cmd))
         return
 
-    # Specific command handlers
     if cmd == "ls":
         handle_ls(args)
         return
@@ -669,7 +692,6 @@ def run_command(cmd, args, foreground=True):
             print(os.getcwd())
         return
 
-    # Other mapped commands
     if mapped and not mapped.startswith("__"):
         win_cmd = mapped
         converted_args = []
@@ -686,7 +708,6 @@ def run_command(cmd, args, foreground=True):
             print(TR.t("Command execution failed: {}", e))
         return
 
-    # Fallback to Bash
     bash = find_bash()
     if bash:
         if bash == "wsl":
@@ -928,7 +949,7 @@ def main():
         print(TR.t(__doc__))
         sys.exit(0)
     if '--version' in sys.argv or '-V' in sys.argv:
-        print(TR.t("linwin v1.2"))
+        print(TR.t("linwin v1.3"))
         sys.exit(0)
 
     if len(sys.argv) < 2 or sys.argv[1] == '--cmd':
